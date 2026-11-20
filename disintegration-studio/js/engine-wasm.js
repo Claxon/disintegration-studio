@@ -12,6 +12,8 @@
  *   Disintegration.wasmReady      a promise of the engine's name once loading has settled
  *   Disintegration.engineInfo()   { status, instantiateMs, memory, tipVariants, outOfMemory, error }
  *   Disintegration.engineLog      set to a function(message) to hear of failures (and readiness)
+ *   Disintegration.loadWasm()     loads the module now; needed only when DISINTEGRATION_WASM_DEFER
+ *                                 was set before this script ran (otherwise it loads at once)
  */
 (function (root) {
   'use strict';
@@ -247,7 +249,15 @@
     failNext: () => { failNext = true; },
   };
   D.engineInfo = D._wasm.info;
+  // Loads the module now (once; again after a failure). Resolves to the engine's name.
+  const canLoad = () => typeof WebAssembly === 'object' && !!root.DISINTEGRATION_WASM;
+  D.loadWasm = function () {
+    if (M.status === 'off') { if (canLoad()) instantiate(); else settle('js'); }
+    else if (M.status === 'failed' && canLoad()) { D.wasmReady = new Promise((res) => { settle = res; }); instantiate(); }
+    return D.wasmReady;
+  };
 
-  if (typeof WebAssembly === 'object' && root.DISINTEGRATION_WASM) instantiate();
-  else settle('js');
+  // A host that sets DISINTEGRATION_WASM_DEFER calls D.loadWasm() itself, once it is ready to
+  // hear about it (the plugin records the step first, in case compiling takes the host down).
+  if (!root.DISINTEGRATION_WASM_DEFER) D.loadWasm();
 })(typeof window !== 'undefined' ? window : globalThis);

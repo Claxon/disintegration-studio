@@ -10,6 +10,7 @@ disintegration-studio/          the plugin
   index.html                    the dialog markup
   styles.css                    the dialog styles
   ui-controls.css, ui-tips.css, ui-previews.css   styles of the settings column
+  js/host-flags.js              settings for the scripts after it (start the WebAssembly engine late)
   js/disintegration-core.js     the engine: erosion, particles, preview compositing (no host APIs)
   js/engine-wasm.js             loads the WebAssembly engine and switches the core over to it
   js/engine-wasm-bin.js         the compiled WebAssembly module, as base64 (generated)
@@ -29,7 +30,8 @@ tools/
   serve.js                      static server for running the UI in a browser
   make-icons.js                 regenerates the icons (with the engine)
 test/engine-test.js             headless checks for the engine; writes pictures to test/out/
-test/ui/                        browser pages for the settings controls, previews, tip mix and engines
+test/ui/                        browser pages for the settings controls, previews, tip mix and engines,
+                                and the crash guard in a fake Photoshop (crash-guard.html)
 docs/                           the user guide, this file, and the pictures they use
 ```
 
@@ -91,6 +93,27 @@ Settings live in `localStorage`: `disintegration.state.v1` (last look), `disinte
 - **Layers** (`build`). Reads the selection and the flat picture at full size; expands the selection and fills it on a new layer (Generative Fill via `syntheticFill`, else Content-Aware Fill on a copy of the picture masked down to the patch); writes the subject, with the selection as its alpha, to a *Subject* layer; adds an empty *Particles* layer; groups them.
 - **Apply** (`write`). Reads the *Subject* layer, renders, writes the inverted erosion map with `imaging.putLayerMask` and the particles with `imaging.putPixels`.
 - **Editing.** If the active layer is, or is inside, a `Disintegration #…` group that has a *Subject* layer, `begin` reuses it. The plate is the document read with *Subject* and *Particles* hidden.
+
+### The crash guard
+
+Some steps can take the whole of Photoshop down on some machines, and a crash leaves no error to catch. So before each such step `guarded(slot, step, fn)` (or `mark()`) writes the step to `disintegration-step.json` in the data folder and flushes the log, and waits for both writes; when the step ends the step is cleared. All file writes go through one queue (`queueWrite`). The steps are:
+
+| Step | Where | Next time, after a crash in it |
+| --- | --- | --- |
+| `wasm-compile` | starting the WebAssembly engine, once per start | `ui.engine = 'js'`: the JavaScript engine for good |
+| `wasm-render` | the first preview frame drawn by the WebAssembly engine after each start | the same |
+| `render-full:wasm` / `render-full:js` | the full-size render in `write()` | WebAssembly: the same; JavaScript: reported only |
+| `select-subject` | Select Subject (`pickSubject`, and the fallback of Box select) | `ui.noAutoSubject`: Select Subject is run only when asked for (**Auto-detect**); a selection is required otherwise. Cleared once Select Subject works. |
+| `object-selection` | Box select's Object Selection | `ui.noObjectSelection`: Select Subject inside the box |
+| `generative-fill` | each Generative Fill attempt | `ui.fill = 'contentAware'` |
+| `encode-preview` | the first preview encoded by Photoshop after each start | `ui.noEncode`: the plugin's own PNG encoder |
+| `content-aware-fill`, `read-pixels`, `read-selection`, `write-pixels`, `write-mask`, `show-dialog` | as named | reported only |
+
+At start-up, before anything else is written, the plugin copies the last session's log to `disintegration-log-previous.txt` and reads the step file. If a step was still under way, `afterCrash()` logs it, makes the changes above, and leaves a note that `beforeCommand()` shows in an alert at the next command. Quitting Photoshop in the middle of one of these steps is counted as a crash.
+
+For the step to be on disk before the WebAssembly module is compiled, `host-flags.js` sets `DISINTEGRATION_WASM_DEFER`, and `engine-wasm.js` then waits for `Disintegration.loadWasm()`, which `main.js` calls once the step is written. Without the flag (Node, the test pages) the module loads as the script runs, as before.
+
+`test/ui/crash-guard.html` (with `node tools/serve.js`) runs the plugin against a fake UXP and Photoshop with a leftover step file, for each of `?s=subject`, `wasm`, `fill` and `clean`, and checks what the plugin does.
 
 ### Things that rest on undocumented Photoshop behaviour
 
@@ -206,7 +229,7 @@ test/ui/wasm-engine.html        the same comparison in a browser (node tools/ser
 
 **What runs where.** `render()` still works out the direction, the grid fields and the paint levels in JavaScript (`resolve`, `renderFields`), and the numbers the passes use (`samplerParams`, `pieceParams`, `tipMix`); the core hands these to `engine-wasm.js` through `Disintegration._core`. The module does the three passes over the pixels and the preview composite. The brush tips are built in JavaScript as before (`tipVariants`, `tipTable`) and copied into the module the first time a render uses them; the module keeps them, keyed by the variants list, so a custom tip set again is copied again.
 
-**Loading.** The scripts load in the order `disintegration-core.js`, `engine-wasm-bin.js`, `engine-wasm.js`. The module is compiled when the script runs: at once where the host allows it (Node, UXP, the desktop app's browser pane), else in the background (a browser's main thread refuses to compile more than 4 KB at once), and until then renders use JavaScript. Base64 is decoded by the script itself (UXP may have no `atob`).
+**Loading.** The scripts load in the order `disintegration-core.js`, `engine-wasm-bin.js`, `engine-wasm.js`. The module is compiled when the script runs, or, when `DISINTEGRATION_WASM_DEFER` is set (the plugin, see [The crash guard](#the-crash-guard)), when `Disintegration.loadWasm()` is called: at once where the host allows it (Node, UXP, the desktop app's browser pane), else in the background (a browser's main thread refuses to compile more than 4 KB at once), and until then renders use JavaScript. Base64 is decoded by the script itself (UXP may have no `atob`).
 
 - `Disintegration.engine` is `'wasm'` or `'js'`; `Disintegration.useWasm(false)` forces JavaScript, `useWasm(true)` goes back (and loads the module again after a failure).
 - `Disintegration.wasmReady` is a promise of the engine's name once loading has settled; `Disintegration.engineInfo()` gives its status, how long it took to load, its memory and how many tip variants it holds.

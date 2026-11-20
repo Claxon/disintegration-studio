@@ -1,0 +1,114 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Crash guard check</title>
+<style>body { background: #222; color: #ddd; font: 13px/1.5 monospace; padding: 16px; } .ok { color: #7c7; } .bad { color: #f77; } #studio, #wrap { display: none; }</style>
+</head>
+<body>
+<h3>Crash guard: the plugin in a fake Photoshop</h3>
+<p>Each scenario starts the plugin as if the last session had ended in the middle of a step (a leftover <code>disintegration-step.json</code>), runs Quick Disintegrate, and checks what it did. <code>?s=</code>: <a href="?s=subject">subject</a> · <a href="?s=wasm">wasm</a> · <a href="?s=fill">fill</a> · <a href="?s=clean">clean</a></p>
+<pre id="out"></pre>
+<script>
+// ---- a fake UXP + Photoshop, enough for start-up and Quick Disintegrate up to picking the subject ----
+(function () {
+  const scenario = (/[?&]s=(\w+)/.exec(location.search) || [, 'subject'])[1];
+  const seeds = {
+    subject: { cmd: { step: 'select-subject', at: 'x' } },
+    wasm: { engine: { step: 'wasm-compile', at: 'x' } },
+    fill: { cmd: { step: 'generative-fill', at: 'x' } },
+    clean: null,
+  };
+  try { localStorage.removeItem('disintegration.ui.v1'); } catch (e) { /* ignore */ }
+  const files = {};
+  if (seeds[scenario]) files['disintegration-step.json'] = JSON.stringify(seeds[scenario]);
+  files['disintegration-log.txt'] = 'the log of the session that crashed\n';
+  const writes = [];
+  const entry = (name) => ({ name, read: async () => { if (!(name in files)) throw new Error('no file'); return files[name]; }, write: async (t) => { files[name] = t; writes.push([name, t]); } });
+  const folder = {
+    getEntry: async (name) => { if (!(name in files)) throw new Error('no file ' + name); return entry(name); },
+    createFile: async (name) => entry(name),
+  };
+  const alerts = [], played = [];
+  const layer = { id: 1, name: 'Background', visible: true, parent: null, kind: 'pixel', isBackgroundLayer: true };
+  const doc = { id: 7, title: 'test.png', width: 400, height: 300, mode: 'RGBColorMode', bitsPerChannel: 'bitDepth8', activeLayers: [layer], layers: [layer], activeHistoryState: { id: 1 } };
+  const mods = {
+    uxp: {
+      versions: { plugin: 'test', uxp: 'fake', host: 'fake' }, host: { version: 'fake' },
+      storage: { localFileSystem: { getDataFolder: async () => folder } },
+      entrypoints: { setup: () => {} },
+    },
+    photoshop: {
+      app: { activeDocument: doc, showAlert: async (m) => { alerts.push(m); } },
+      core: { executeAsModal: (fn) => fn({ hostControl: { suspendHistory: async () => 1, resumeHistory: async () => {} }, reportProgress: () => {} }) },
+      imaging: {},
+      action: { batchPlay: async (descs) => { played.push(descs[0]._obj); return [{}]; } },
+      constants: { LayerKind: { GROUP: 'group' }, ElementPlacement: {} },
+    },
+  };
+  window.require = (n) => { if (!mods[n]) throw new Error('no module ' + n); return mods[n]; };
+  window.__fake = { scenario, files, writes, alerts, played };
+})();
+</script>
+<div id="wrap"><!-- the dialog markup is loaded below --></div>
+<script>
+// the dialog markup, so main.js finds its elements
+(function () {
+  const x = new XMLHttpRequest();
+  x.open('GET', '../../disintegration-studio/index.html', false);
+  x.send();
+  const body = /<body[^>]*>([\s\S]*?)<script/i.exec(x.responseText)[1];
+  document.getElementById('wrap').innerHTML = body;
+})();
+</script>
+<script src="../../disintegration-studio/js/host-flags.js"></script>
+<script src="../../disintegration-studio/js/disintegration-core.js"></script>
+<script src="../../disintegration-studio/js/engine-wasm-bin.js"></script>
+<script src="../../disintegration-studio/js/engine-wasm.js"></script>
+<script src="../../disintegration-studio/js/presets.js"></script>
+<script src="../../disintegration-studio/js/ui-raster.js"></script>
+<script src="../../disintegration-studio/js/ui-controls.js"></script>
+<script src="../../disintegration-studio/js/ui-tips.js"></script>
+<script src="../../disintegration-studio/js/ui-previews.js"></script>
+<script src="../../disintegration-studio/js/main.js"></script>
+<script>
+(async function () {
+  const F = window.__fake, out = document.getElementById('out');
+  const results = [];
+  const check = (name, ok, info) => { results.push({ name, ok: !!ok, info }); out.innerHTML += '<span class="' + (ok ? 'ok' : 'bad') + '">' + (ok ? 'ok  ' : 'FAIL') + '</span> ' + name + (info ? '  — ' + info : '') + '\n'; };
+  await new Promise((r) => setTimeout(r, 600));
+  const ui = () => JSON.parse(localStorage.getItem('disintegration.ui.v1') || '{}');
+  check('the last session’s log is kept', F.files['disintegration-log-previous.txt'] === 'the log of the session that crashed\n');
+  await window.__disintegration.quickDisintegrate();
+  await new Promise((r) => setTimeout(r, 400));
+  const log = F.files['disintegration-log.txt'] || '';
+  const steps = JSON.parse(F.files['disintegration-step.json'] || '{}');
+  if (F.scenario === 'subject') {
+    check('the user is told what happened', F.alerts.length && /Select Subject/.test(F.alerts[0]), F.alerts[0]);
+    check('Select Subject is off', ui().noAutoSubject === true);
+    check('Quick Disintegrate does not run Select Subject', F.played.indexOf('autoCutout') < 0, F.played.join(','));
+    check('it asks for a selection instead', /no longer runs Select Subject/.test(log));
+  }
+  if (F.scenario === 'wasm') {
+    check('the user is told what happened', F.alerts.length && /WebAssembly/.test(F.alerts[0]), F.alerts[0]);
+    check('the JavaScript engine is used', ui().engine === 'js' && Disintegration.engine === 'js', Disintegration.engine);
+    check('the module was not compiled', Disintegration.engineInfo().status === 'off', Disintegration.engineInfo().status);
+  }
+  if (F.scenario === 'fill') {
+    check('the user is told what happened', F.alerts.length && /Generative Fill/.test(F.alerts[0]), F.alerts[0]);
+    check('the background is Content-Aware Fill', ui().fill === 'contentAware');
+  }
+  if (F.scenario === 'clean') {
+    // (the fake Select Subject finds nothing, so the usual "couldn't find a subject" alert does come)
+    check('no crash alert after a clean session', !F.alerts.some((a) => /closed last time/.test(a)), F.alerts.join(' | '));
+    check('the WebAssembly engine loads', Disintegration.engine === 'wasm', Disintegration.engine);
+    check('Select Subject was run, guarded', F.played.indexOf('autoCutout') >= 0 && /step cmd select-subject/.test(log));
+    check('the engine step was recorded before compiling', F.writes.some((w) => w[0] === 'disintegration-step.json' && /wasm-compile/.test(w[1])));
+  }
+  check('nothing is left marked as under way', !Object.keys(steps).length, JSON.stringify(steps));
+  window.__results = results;
+  out.innerHTML += '\n' + (results.every((r) => r.ok) ? 'all checks passed' : 'SOME CHECKS FAILED') + '\n\n--- log ---\n' + log.replace(/</g, '&lt;');
+})();
+</script>
+</body>
+</html>

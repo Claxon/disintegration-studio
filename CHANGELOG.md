@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- **If Photoshop closes while the plugin is working**, the next time you use it the plugin says which step it was on and stops doing that step by itself: it uses its JavaScript engine instead of the WebAssembly one, asks you to select the subject instead of running Select Subject, uses Content-Aware Fill instead of Generative Fill, or encodes the preview itself. The log of that session is kept as `disintegration-log-previous.txt`.
+- The WebAssembly engine is now started after the plugin has loaded, not while it loads.
+- The plugin no longer probes the graphics card (canvas and WebGL) at start-up just to write it in the log.
+
 ## 1.0.0
 
 First public release.

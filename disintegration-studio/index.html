@@ -116,6 +116,8 @@
     </div>
   </dialog>
 
+  <!-- the plugin starts the WebAssembly engine itself, after recording that step (see main.js, crash guard) -->
+  <script src="js/host-flags.js"></script>
   <script src="js/disintegration-core.js"></script>
   <!-- the same engine compiled to WebAssembly (engine-wasm/), used once it has loaded -->
   <script src="js/engine-wasm-bin.js"></script>

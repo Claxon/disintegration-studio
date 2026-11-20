@@ -13,7 +13,21 @@
   // ---------------------------------------------------------------------------
   // Diagnostics log (UXP: written to the plugin data folder as disintegration-log.txt)
   // ---------------------------------------------------------------------------
+  const LOG_FILE = 'disintegration-log.txt', PREV_LOG = 'disintegration-log-previous.txt', STEP_FILE = 'disintegration-step.json';
   let logBuf = '', logTimer = null;
+  // Every file write goes through one queue, so writes to the same file never overlap.
+  let io = Promise.resolve(), dataDir = null;
+  async function dataFolder() {
+    if (!dataDir) dataDir = await require('uxp').storage.localFileSystem.getDataFolder();
+    return dataDir;
+  }
+  function queueWrite(name, text) {
+    io = io.then(async () => {
+      const f = await (await dataFolder()).createFile(name, { overwrite: true });
+      await f.write(text());
+    }).catch(() => { /* no log */ });
+    return io;
+  }
   function log(...args) {
     const line = new Date().toISOString() + ' ' + args.map((a) => {
       if (a instanceof Error) return (a.message || '') + '\n' + (a.stack || '');
@@ -24,14 +38,73 @@
     logBuf = (logBuf + line + '\n').slice(-60000);
     if (!IS_UXP) return;
     clearTimeout(logTimer);
-    logTimer = setTimeout(async () => {
-      try {
-        const fs = require('uxp').storage.localFileSystem;
-        const folder = await fs.getDataFolder();
-        const f = await folder.createFile('disintegration-log.txt', { overwrite: true });
-        await f.write(logBuf);
-      } catch (e) { /* ignore */ }
-    }, 200);
+    logTimer = setTimeout(() => queueWrite(LOG_FILE, () => logBuf), 200);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Crash guard. Some steps can take Photoshop down with them on some machines: Select Subject,
+  // Generative Fill, compiling the WebAssembly engine, a first render or preview encode. Before
+  // each one, the step is written to disintegration-step.json and the log is flushed (both
+  // awaited); afterwards the step is cleared. If Photoshop dies, the file still names the step:
+  // the next start logs it, tells the user, and goes round that step from then on.
+  // ---------------------------------------------------------------------------
+  const steps = {}; // what is under way, by slot: { engine: { step, at }, cmd: …, preview: …, dialog: … }
+  let prevSteps = null; // what was under way when the last session ended, if it ended in the middle of something
+  let crashNote = '';   // told to the user at the next command
+  // Before anything is written: keep the last session's log and see whether it ended mid-step.
+  const startup = !IS_UXP ? Promise.resolve() : (io = io.then(async () => {
+    const folder = await dataFolder();
+    try { const s = JSON.parse(await (await folder.getEntry(STEP_FILE)).read()); if (s && Object.keys(s).length) prevSteps = s; } catch (e) { /* no step file */ }
+    try { const t = await (await folder.getEntry(LOG_FILE)).read(); await (await folder.createFile(PREV_LOG, { overwrite: true })).write(t); } catch (e) { /* no log yet */ }
+  }).catch(() => { /* no storage */ }));
+  function writeSteps() { return IS_UXP ? queueWrite(STEP_FILE, () => JSON.stringify(steps)) : Promise.resolve(); }
+  // records that `what` is starting in `slot` (null: nothing is), and resolves once that is on disk
+  function mark(slot, what) {
+    if (what) { steps[slot] = { step: what, at: new Date().toISOString() }; log('step', slot, what); } else delete steps[slot];
+    if (!IS_UXP) return Promise.resolve();
+    if (what) { clearTimeout(logTimer); queueWrite(LOG_FILE, () => logBuf); }
+    return writeSteps();
+  }
+  // runs fn as step `what`: on disk before it starts, cleared (back to what was there) when it ends
+  async function guarded(slot, what, fn) {
+    const prev = steps[slot] ? steps[slot].step : null;
+    await mark(slot, what);
+    try { return await fn(); } finally { mark(slot, prev); }
+  }
+  const STEP_NAMES = {
+    'wasm-compile': 'loading its WebAssembly engine', 'wasm-render': 'drawing the first preview with its WebAssembly engine',
+    'render-full:wasm': 'rendering the effect at full size', 'render-full:js': 'rendering the effect at full size',
+    'select-subject': 'running Select Subject', 'object-selection': 'running Object Selection in the box',
+    'generative-fill': 'running Generative Fill', 'content-aware-fill': 'running Content-Aware Fill',
+    'read-pixels': 'reading the picture', 'read-selection': 'reading the selection', 'write-pixels': 'writing a layer', 'write-mask': 'writing the layer mask',
+    'encode-preview': 'encoding the preview picture', 'show-dialog': 'opening the dialog',
+  };
+  // After a session that ended mid-step: log it, stop doing what crashed, and tell the user once.
+  function afterCrash() {
+    if (!prevSteps) return;
+    const list = Object.keys(prevSteps).map((k) => prevSteps[k] && prevSteps[k].step).filter(Boolean);
+    log('the last session ended during', prevSteps);
+    const changes = [];
+    if (list.some((s) => /wasm/.test(s)) && ui.engine !== 'js') { ui.engine = 'js'; changes.push('it now uses its JavaScript engine (a little slower)'); }
+    if (list.indexOf('select-subject') >= 0 && !ui.noAutoSubject) { ui.noAutoSubject = true; changes.push('it no longer runs Select Subject by itself: select the subject yourself first (Auto-detect in the dialog still runs it)'); }
+    if (list.indexOf('object-selection') >= 0 && !ui.noObjectSelection) { ui.noObjectSelection = true; changes.push('Box select now uses Select Subject inside the box'); }
+    if (list.indexOf('generative-fill') >= 0 && ui.fill === 'generative') { ui.fill = 'contentAware'; changes.push('the background is now filled with Content-Aware Fill (you can change it back in the dialog)'); }
+    if (list.indexOf('encode-preview') >= 0 && !ui.noEncode) { ui.noEncode = true; changes.push('the preview is now encoded by the plugin itself'); }
+    store.set(LS_UI, ui);
+    log('crash guard changes', changes);
+    const what = list.map((s) => STEP_NAMES[s] || s).join(', then ');
+    crashNote = 'Photoshop closed last time while Disintegration Studio was ' + what + '.' +
+      (changes.length ? ' To avoid that, ' + changes.join('; ') + '.' : '') +
+      ' The log of that session is ' + PREV_LOG + ' in the plugin’s data folder.';
+    writeSteps(); // the crash is dealt with: don't report it again
+  }
+  // the crash note, once, before a command does anything
+  async function beforeCommand() {
+    await startup;
+    if (!crashNote) return;
+    const n = crashNote;
+    crashNote = '';
+    try { await bridge.alert(n); } catch (e) { /* ignore */ }
   }
 
   // ---------------------------------------------------------------------------
@@ -937,6 +1010,7 @@
     const wait = drag && drag.mode !== 'pan' ? Math.max(0, renderEnd + DRAG_GAP_MS - Date.now()) : 0;
     setTimeout(doRender, wait);
   }
+  let wasmProven = false;
   async function doRender() {
     queued = false;
     if (!ctx) return;
@@ -951,10 +1025,16 @@
         const draft = lv > base;
         forceFull = false;
         const c = L[lv];
+        // the first frame the WebAssembly engine draws after each start is guarded (see mark())
+        const proving = D.engine === 'wasm' && !wasmProven;
+        if (proving) await mark('preview', 'wasm-render');
         const t0 = Date.now();
-        const res = viewMode === 'before' ? null : D.render(c, fx, viewMode === 'mask' ? { noParticles: true } : undefined);
-        const t1 = Date.now();
-        lastComp = D.composite(c, res, { view: viewMode });
+        let res = null, t1 = t0;
+        try {
+          res = viewMode === 'before' ? null : D.render(c, fx, viewMode === 'mask' ? { noParticles: true } : undefined);
+          t1 = Date.now();
+          lastComp = D.composite(c, res, { view: viewMode });
+        } finally { if (proving) { wasmProven = true; mark('preview', null); } }
         perf.n++; perf.render += t1 - t0; perf.comp += Date.now() - t1; if (draft) perf.drafts++;
         if (Date.now() - t0 > perf.slow) perf.slow = Date.now() - t0;
         lastSig = '';
@@ -1174,6 +1254,7 @@
     req = req || { subject: 'init' };
     let s = null;
     try {
+      await beforeCommand();
       s = await bridge.begin({ subject: req.subject, box: req.box, quality: +ui.quality, fill: ui.fill });
     } catch (e) {
       busy = false;
@@ -1270,6 +1351,7 @@
     if (studioOpen || busy) return;
     busy = true;
     try {
+      await beforeCommand();
       const q = D.normalize(fx);
       q.strokes = []; q.autoOrigin = true; q.autoAngle = true; q.auto = true;
       const key = await bridge.quick(q, ui.fill);
@@ -1286,6 +1368,7 @@
     if (studioOpen || busy) return;
     busy = true;
     try {
+      await beforeCommand();
       if (customTips.length >= MAX_TIPS) throw new Error('You already have ' + MAX_TIPS + ' tips of your own. Delete one in the dialog (Brush tips \u203a My tips) first.');
       const tip = await bridge.captureTip();
       if (!tip) throw new Error('There is nothing there to make a brush tip from.');
@@ -1444,7 +1527,7 @@
       let res = null, lastErr = null;
       for (let i = 0; i < tries.length && !res; i++) {
         try {
-          res = await imaging.getPixels(Object.assign({}, req, tries[i]));
+          res = await guarded('cmd', 'read-pixels', () => imaging.getPixels(Object.assign({}, req, tries[i])));
           profile = tries[i].colorProfile || res.imageData.colorProfile || SRGB;
           if (i) log('getPixels worked with', tries[i]);
         } catch (e) { lastErr = e; log('getPixels attempt failed', tries[i], e); }
@@ -1459,7 +1542,7 @@
     }
     // the current selection as a mask the size of the document
     async function readSelection(d) {
-      const res = await imaging.getSelection({ documentID: d.id });
+      const res = await guarded('cmd', 'read-selection', () => imaging.getSelection({ documentID: d.id }));
       return unpack(res, d.width, d.height, 0, 1);
     }
     function shrinkMask(src, W, H, tw, th) {
@@ -1490,7 +1573,7 @@
           id = await imaging.createImageDataFromBuffer(buf, opt);
           const req = { documentID: d.id, layerID: layer.id, imageData: id, replace: true };
           if (left || top) req.targetBounds = { left: left || 0, top: top || 0 };
-          await imaging.putPixels(req);
+          await guarded('cmd', 'write-pixels', () => imaging.putPixels(req));
           done = true;
         } catch (e) { lastErr = e; log('putPixels attempt failed', { profile: opt.colorProfile || '(none)' }, e); }
         if (id) id.dispose();
@@ -1523,7 +1606,7 @@
           let id = null, done = false;
           try {
             id = await grayData(buf, W, H);
-            await imaging.putLayerMask({ documentID: d.id, layerID: layer.id, imageData: id, replace: true });
+            await guarded('cmd', 'write-mask', () => imaging.putLayerMask({ documentID: d.id, layerID: layer.id, imageData: id, replace: true }));
             done = true;
           } catch (e) { lastErr = e; log('putLayerMask attempt failed', { type: buf.constructor.name }, e); }
           if (id) id.dispose();
@@ -1549,8 +1632,9 @@
       const inBox = (x, y) => x >= r.left && x < r.right && y >= r.top && y < r.bottom;
       const measure = (sel) => { let inside = 0; for (let y = r.top; y < r.bottom; y++) for (let x = r.left; x < r.right; x++) inside += sel[y * W + x]; return inside / 255 / Math.max(1, (r.right - r.left) * (r.bottom - r.top)); };
       // 1. the Object Selection tool's "find the object in this rectangle"
-      try {
-        await play({ _obj: 'set', _target: [{ _ref: 'channel', _property: 'selection' }], to: rect, deepSelect: true, objectSelectionMode: 0, magicLassoAutoEnhance: true, smartSubtract: true }, 'Object selection');
+      if (ui.noObjectSelection) log('object selection skipped (it crashed before)');
+      else try {
+        await guarded('cmd', 'object-selection', () => play({ _obj: 'set', _target: [{ _ref: 'channel', _property: 'selection' }], to: rect, deepSelect: true, objectSelectionMode: 0, magicLassoAutoEnhance: true, smartSubtract: true }, 'Object selection'));
         if (await hasSelection(d)) {
           const cover = measure((await readSelection(d)).data);
           log('object selection covers', cover);
@@ -1558,7 +1642,7 @@
         }
       } catch (e) { log('object selection failed', e); }
       // 2. fall back to Select Subject, kept only inside the box
-      await play({ _obj: 'autoCutout', sampleAllLayers: true }, 'Select Subject');
+      await guarded('cmd', 'select-subject', () => play({ _obj: 'autoCutout', sampleAllLayers: true }, 'Select Subject'));
       if (!(await hasSelection(d))) throw new Error('Photoshop found no subject in that box.');
       const sel = (await readSelection(d)).data;
       let any = 0;
@@ -1589,12 +1673,17 @@
       if (mode === 'init' && (await hasSelection(d))) return 'selection';
       await useVisibleLayer(d);
       if (mode === 'box') { await objectSelect(d, box); return 'box'; }
-      try { await play({ _obj: 'autoCutout', sampleAllLayers: true }, 'Select Subject'); } catch (e) {
-        log('Select Subject failed, trying once more', e);
-        await new Promise((r) => setTimeout(r, 400));
-        await play({ _obj: 'autoCutout', sampleAllLayers: true }, 'Select Subject');
-      }
+      // after a crash in Select Subject, it is run only when asked for (Auto-detect in the dialog)
+      if (mode === 'init' && ui.noAutoSubject) throw new Error('Photoshop closed once while running Select Subject for this plugin, so it no longer runs Select Subject by itself. Select the subject yourself (with any selection tool, or Select › Subject), then run the command again. Auto-detect in the dialog still runs it.');
+      await guarded('cmd', 'select-subject', async () => {
+        try { await play({ _obj: 'autoCutout', sampleAllLayers: true }, 'Select Subject'); } catch (e) {
+          log('Select Subject failed, trying once more', e);
+          await new Promise((r) => setTimeout(r, 400));
+          await play({ _obj: 'autoCutout', sampleAllLayers: true }, 'Select Subject');
+        }
+      });
       if (!(await hasSelection(d))) throw new Error('Photoshop couldn’t find a subject. Select it yourself with any selection tool, then open Disintegration Studio again.');
+      if (ui.noAutoSubject) { ui.noAutoSubject = false; store.set(LS_UI, ui); log('Select Subject worked again: it runs by itself again'); }
       return 'auto';
     }
 
@@ -1663,7 +1752,7 @@
         const tries = [['ginp', true], ['tinp', true], ['ginp', false]];
         for (let i = 0; i < tries.length; i++) {
           try {
-            await play(genFillDesc(d, tries[i][0], tries[i][1]), 'Generative Fill');
+            await guarded('cmd', 'generative-fill', () => play(genFillDesc(d, tries[i][0], tries[i][1]), 'Generative Fill'));
             const made = allLayers(d.layers).filter((l) => !before[l.id]);
             if (!made.length) throw new Error('Generative Fill made no layer');
             try { made[0].name = FILL; } catch (e) { /* keep its name */ }
@@ -1676,7 +1765,7 @@
       // Content-Aware Fill: a copy of the picture, filled where the subject is, masked down to that patch
       const l = await newLayer(d, FILL);
       await putRGBA(d, l, comp, W, H, bits);
-      await play({ _obj: 'fill', using: { _enum: 'fillContents', _value: 'contentAware' }, opacity: { _unit: 'percentUnit', _value: 100 }, mode: { _enum: 'blendMode', _value: 'normal' } }, 'Content-Aware Fill');
+      await guarded('cmd', 'content-aware-fill', () => play({ _obj: 'fill', using: { _enum: 'fillContents', _value: 'contentAware' }, opacity: { _unit: 'percentUnit', _value: 100 }, mode: { _enum: 'blendMode', _value: 'normal' } }, 'Content-Aware Fill'));
       try {
         await play({ _obj: 'make', new: { _class: 'channel' }, at: { _ref: 'channel', _enum: 'channel', _value: 'mask' }, using: { _enum: 'userMaskEnabled', _value: 'revealSelection' } }, 'Mask the fill');
       } catch (e) { log('masking the fill failed (the layer stays whole)', e); }
@@ -1734,7 +1823,7 @@
           if (!subj) subj = (await readPixels(d, cur.subject.id, 0)).data;
           progress(m, 0.45, 'rendering');
           const c = D.prepare({ width: W, height: H, subject: subj });
-          const res = D.render(c, fxState, { ref });
+          const res = await guarded('cmd', 'render-full:' + D.engine, async () => D.render(c, fxState, { ref }));
           log('rendered', { w: W, h: H, particles: res.count });
           progress(m, 0.8, 'writing the layers');
           const mask = res.erode;
@@ -1864,11 +1953,15 @@
         const s = img.data;
         for (let i = 0, j = 0; i < n * 4; i += 4, j += 3) { rgb[j] = s[i]; rgb[j + 1] = s[i + 1]; rgb[j + 2] = s[i + 2]; }
         let url = null;
-        if (!bridge._noEncode) {
+        if (!bridge._noEncode && !ui.noEncode) {
           try {
-            const id = await imaging.createImageDataFromBuffer(rgb, { width: img.width, height: img.height, components: 3, chunky: true, colorSpace: 'RGB', colorProfile: SRGB });
-            const b64 = await imaging.encodeImageData({ imageData: id, base64: true });
-            id.dispose();
+            const enc = async () => {
+              const id = await imaging.createImageDataFromBuffer(rgb, { width: img.width, height: img.height, components: 3, chunky: true, colorSpace: 'RGB', colorProfile: SRGB });
+              try { return await imaging.encodeImageData({ imageData: id, base64: true }); } finally { id.dispose(); }
+            };
+            // the first encode of each start is guarded; after that it is known to work here
+            const b64 = bridge._encodeOk ? await enc() : await guarded('preview', 'encode-preview', enc);
+            bridge._encodeOk = true;
             url = 'data:image/jpeg;base64,' + (typeof b64 === 'string' ? b64 : toBase64(new Uint8Array(b64)));
           } catch (e) {
             log('encodeImageData failed, using PNG fallback', e);
@@ -1879,7 +1972,8 @@
         return url;
       },
       alert(msg) {
-        try { app.showAlert('Disintegration Studio: ' + msg); } catch (e) { log('alert failed', e); }
+        try { return app.showAlert('Disintegration Studio: ' + msg); } catch (e) { log('alert failed', e); }
+        return null;
       },
       showDialog(dlg) {
         // UXP doesn't keep a modal dialog on screen, so pick a size that fits. Use the screen
@@ -1899,7 +1993,12 @@
         log('dialog size', { W, H, screen: known ? [scrW, scrH] : 'unknown', saved: [ui.dlgW2, ui.dlgH2], dpr: window.devicePixelRatio });
         dlgReq = { w: W, h: H }; dlgBase = null;
         sizeColumns(W, H); // give the content its size first, so it can't stretch the dialog
-        return dlg.uxpShowModal({ title: 'Disintegration Studio', resize: 'both', size: { width: W, height: H } });
+        // the dialog is up once it has been on screen for a moment
+        return mark('dialog', 'show-dialog').then(() => {
+          const shown = setTimeout(() => mark('dialog', null), 1500);
+          return dlg.uxpShowModal({ title: 'Disintegration Studio', resize: 'both', size: { width: W, height: H } })
+            .then((r) => { clearTimeout(shown); mark('dialog', null); return r; }, (e) => { clearTimeout(shown); mark('dialog', null); throw e; });
+        });
       },
       init() {
         try {
@@ -2108,11 +2207,19 @@
     setTimeout(() => layoutAll(true), 50);
     log('Disintegration Studio started', { uxp: IS_UXP, runtime: runtimeFeatures() });
     showVersion();
-    // which engine renders (WebAssembly once it has loaded; JavaScript before that, or after a failure)
+    // which engine renders (WebAssembly once it has loaded; JavaScript before that, after a failure,
+    // or for good after Photoshop closed while it was loading or drawing)
     if (D.wasmReady) {
       D.engineLog = (m) => log('engine', m);
       D.wasmReady.then(() => log('engine ready', D.engine, D.engineInfo ? D.engineInfo() : null));
     }
+    startup.then(async () => {
+      afterCrash();
+      if (!D.loadWasm) return;
+      if (ui.engine === 'js') { D.useWasm(false); log('engine: JavaScript (WebAssembly is switched off)'); return; }
+      await mark('engine', 'wasm-compile');
+      try { await D.loadWasm(); } finally { mark('engine', null); }
+    }).catch((e) => log('engine start failed', e));
     renderTabs();
     renderInspector();
     renderBrushFields();
@@ -2148,9 +2255,7 @@
     has('worker', () => typeof Worker);
     has('sharedArrayBuffer', () => typeof SharedArrayBuffer);
     has('offscreenCanvas', () => typeof OffscreenCanvas);
-    has('gpu', () => typeof navigator !== 'undefined' && !!navigator.gpu);
-    has('canvas2d', () => { const c = document.createElement('canvas'); return !!(c.getContext && c.getContext('2d')); });
-    has('webgl', () => { const c = document.createElement('canvas'); return !!(c.getContext && (c.getContext('webgl2') || c.getContext('webgl'))); });
+    // (no canvas, WebGL or GPU probes: they make native calls on the graphics driver, for a log line)
     has('hardwareConcurrency', () => (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined));
     has('uxpVersion', () => (IS_UXP ? require('uxp').versions.uxp : undefined));
     has('host', () => (IS_UXP ? require('uxp').host.version : undefined));
