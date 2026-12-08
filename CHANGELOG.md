@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- **Updates itself with Nova Updater.** Installing registers the plugin with Nova Updater, the Nova Reaction tray app that keeps apps up to date, and installs Nova Updater too if this computer hasn't got it. Nova Updater then installs each new version of the plugin by itself; Photoshop picks it up the next time it starts. Uninstalling stops it.
+- The installer asks nothing, so it can run hidden, and running it again over an installed version is fine. If Photoshop is open it waits for it to close, as before.
+
 ## 1.0.1
 
 - **If Photoshop closes while the plugin is working**, the next time you use it the plugin says which step it was on and stops doing that step by itself: it uses its JavaScript engine instead of the WebAssembly one, asks you to select the subject instead of running Select Subject, uses Content-Aware Fill instead of Generative Fill, or encodes the preview itself. The log of that session is kept as `disintegration-log-previous.txt`.
